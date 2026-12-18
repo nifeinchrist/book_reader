@@ -1,4 +1,4 @@
-package com.example.book_reader
+package com.vocalis.app
 
 import io.flutter.embedding.android.FlutterActivity
 

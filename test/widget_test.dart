@@ -57,4 +57,46 @@ void main() {
     expect(find.text('Saved book'), findsOneWidget);
     expect(find.text('Continue · 35%'), findsOneWidget);
   });
+
+  testWidgets('ignores malformed saved library records', (tester) async {
+    await tester.runAsync(
+      () => Hive.box<String>('vocalis_books').put('broken-book', '{not-json'),
+    );
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+
+    expect(find.text('Your shelf is waiting'), findsOneWidget);
+    expect(
+      Hive.box<String>('vocalis_books').containsKey('broken-book'),
+      isFalse,
+    );
+  });
+
+  testWidgets('removes a saved book after confirmation', (tester) async {
+    final book = BookEntry(
+      id: 'delete-me',
+      title: 'Delete me',
+      author: 'A reader',
+      text: 'A passage.',
+      format: 'TXT',
+    );
+    await tester.runAsync(
+      () => Hive.box<String>(
+        'vocalis_books',
+      ).put(book.id, jsonEncode(book.toJson())),
+    );
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Remove Delete me'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Remove book?'), findsOneWidget);
+    await tester.tap(find.text('Remove'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Delete me'), findsNothing);
+    expect(Hive.box<String>('vocalis_books').containsKey('delete-me'), isFalse);
+  });
 }

@@ -7,6 +7,11 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
+import 'book_entry.dart';
+import 'book_parser.dart';
+
+export 'book_entry.dart';
+export 'book_parser.dart';
 
 const _booksBoxName = 'vocalis_books';
 const _ink = Color(0xFF30213F);
@@ -43,51 +48,6 @@ class MyApp extends StatelessWidget {
   }
 }
 
-class BookEntry {
-  const BookEntry({
-    required this.id,
-    required this.title,
-    required this.author,
-    required this.text,
-    required this.format,
-    this.progress = 0,
-  });
-
-  final String id;
-  final String title;
-  final String author;
-  final String text;
-  final String format;
-  final double progress;
-
-  Map<String, Object> toJson() => {
-    'id': id,
-    'title': title,
-    'author': author,
-    'text': text,
-    'format': format,
-    'progress': progress,
-  };
-
-  factory BookEntry.fromJson(Map<String, dynamic> json) => BookEntry(
-    id: json['id'] as String,
-    title: json['title'] as String,
-    author: json['author'] as String,
-    text: json['text'] as String,
-    format: json['format'] as String,
-    progress: (json['progress'] as num?)?.toDouble() ?? 0,
-  );
-
-  BookEntry copyWith({double? progress}) => BookEntry(
-    id: id,
-    title: title,
-    author: author,
-    text: text,
-    format: format,
-    progress: progress ?? this.progress,
-  );
-}
-
 String _voiceLabel(Map<String, dynamic> voice) {
   final name = voice['name']?.toString() ?? 'Voice';
   final locale = voice['locale']?.toString() ?? '';
@@ -121,10 +81,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   void initState() {
     super.initState();
-    for (final record in _booksBox.values) {
-      _books.add(
-        BookEntry.fromJson(jsonDecode(record) as Map<String, dynamic>),
-      );
+    for (final entry in _booksBox.toMap().entries) {
+      try {
+        final json = jsonDecode(entry.value) as Map<String, dynamic>;
+        _books.add(BookEntry.fromJson(json));
+      } catch (_) {
+        unawaited(_booksBox.delete(entry.key));
+      }
     }
     _loadVoices();
   }
@@ -164,6 +127,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
       }
 
       final book = await _parseBook(file.name, bytes);
+      final duplicate = _books.where(
+        (item) =>
+            item.format == book.format &&
+            item.title == book.title &&
+            item.author == book.author &&
+            item.text == book.text,
+      );
+      if (duplicate.isNotEmpty) {
+        if (!mounted) return;
+        setState(() => _isImporting = false);
+        _showMessage('This book is already in your library.');
+        _openBook(duplicate.first);
+        return;
+      }
       await _booksBox.put(book.id, jsonEncode(book.toJson()));
       if (!mounted) return;
       setState(() {
@@ -193,7 +170,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       }
       return BookEntry(
         id: DateTime.now().microsecondsSinceEpoch.toString(),
-        title: _titleFromFileName(fileName),
+        title: titleFromFileName(fileName),
         author: 'Unknown author',
         text: text,
         format: 'TXT',
@@ -205,7 +182,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       final chapters = <String>[];
       void collect(List<EpubChapter>? items) {
         for (final chapter in items ?? const <EpubChapter>[]) {
-          final content = _plainText(chapter.HtmlContent ?? '');
+          final content = plainTextFromHtml(chapter.HtmlContent ?? '');
           if (content.isNotEmpty) {
             final title = chapter.Title?.trim();
             chapters.add(
@@ -228,7 +205,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         id: DateTime.now().microsecondsSinceEpoch.toString(),
         title: epub.Title?.trim().isNotEmpty == true
             ? epub.Title!.trim()
-            : _titleFromFileName(fileName),
+            : titleFromFileName(fileName),
         author: epub.Author?.trim().isNotEmpty == true
             ? epub.Author!.trim()
             : 'Unknown author',
@@ -238,29 +215,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
 
     throw const FormatException('Please choose a TXT or EPUB book.');
-  }
-
-  String _plainText(String html) {
-    return html
-        .replaceAll(
-          RegExp(r'<(br|/p|/div|/h[1-6]|/li)[^>]*>', caseSensitive: false),
-          '\n',
-        )
-        .replaceAll(RegExp(r'<[^>]*>'), ' ')
-        .replaceAll('&nbsp;', ' ')
-        .replaceAll('&amp;', '&')
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&#39;', "'")
-        .replaceAll(RegExp(r'[ \t]+'), ' ')
-        .replaceAll(RegExp(r'\n\s*\n+'), '\n\n')
-        .trim();
-  }
-
-  String _titleFromFileName(String fileName) {
-    final name = fileName.replaceFirst(RegExp(r'\.[^.]+$'), '');
-    return name.replaceAll(RegExp(r'[_-]+'), ' ').trim();
   }
 
   void _openBook(BookEntry book) {
@@ -284,6 +238,70 @@ class _LibraryScreenState extends State<LibraryScreen> {
       await _booksBox.put(book.id, jsonEncode(book.toJson()));
     } catch (error) {
       if (mounted) _showMessage('Could not save your reading position: $error');
+    }
+  }
+
+  Future<void> _deleteBook(BookEntry book) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Remove book?'),
+        content: Text('Remove "${book.title}" from your Vocalis library?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFB42318),
+            ),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    try {
+      final index = _books.indexWhere((item) => item.id == book.id);
+      if (index < 0) return;
+      await _booksBox.delete(book.id);
+      if (!mounted) return;
+      setState(() => _books.removeAt(index));
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('"${book.title}" was removed.'),
+          behavior: SnackBarBehavior.floating,
+          action: SnackBarAction(
+            label: 'Undo',
+            textColor: Colors.white,
+            onPressed: () => unawaited(_restoreDeletedBook(book, index)),
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        _showMessage('Could not remove this book: $error');
+      }
+    }
+  }
+
+  Future<void> _restoreDeletedBook(BookEntry book, int originalIndex) async {
+    try {
+      await _booksBox.put(book.id, jsonEncode(book.toJson()));
+      if (!mounted) return;
+      setState(() {
+        if (_books.any((item) => item.id == book.id)) return;
+        final index = originalIndex.clamp(0, _books.length).toInt();
+        _books.insert(index, book);
+      });
+    } catch (error) {
+      if (mounted) {
+        _showMessage('Could not restore this book: $error');
+      }
     }
   }
 
@@ -469,7 +487,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   if (_books.isEmpty)
                     _EmptyLibrary(onAddBook: _addBook)
                   else
-                    _BookGrid(books: _books, onOpenBook: _openBook),
+                    _BookGrid(
+                      books: _books,
+                      onOpenBook: _openBook,
+                      onDeleteBook: _deleteBook,
+                    ),
                   const SizedBox(height: 42),
                   const Text(
                     'THREE EASY STEPS',
@@ -732,10 +754,15 @@ class _EmptyLibrary extends StatelessWidget {
 }
 
 class _BookGrid extends StatelessWidget {
-  const _BookGrid({required this.books, required this.onOpenBook});
+  const _BookGrid({
+    required this.books,
+    required this.onOpenBook,
+    required this.onDeleteBook,
+  });
 
   final List<BookEntry> books;
   final ValueChanged<BookEntry> onOpenBook;
+  final ValueChanged<BookEntry> onDeleteBook;
 
   @override
   Widget build(BuildContext context) {
@@ -759,22 +786,44 @@ class _BookGrid extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Container(
-                      height: 132,
-                      width: double.infinity,
-                      decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          colors: [Color(0xFF7443E8), Color(0xFFB88CFF)],
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
+                    Stack(
+                      children: [
+                        Container(
+                          height: 132,
+                          width: double.infinity,
+                          decoration: BoxDecoration(
+                            gradient: const LinearGradient(
+                              colors: [Color(0xFF7443E8), Color(0xFFB88CFF)],
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                            ),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: const Icon(
+                            Icons.menu_book_rounded,
+                            size: 38,
+                            color: Colors.white,
+                          ),
                         ),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Icon(
-                        Icons.menu_book_rounded,
-                        size: 38,
-                        color: Colors.white,
-                      ),
+                        Positioned(
+                          right: 6,
+                          top: 6,
+                          child: IconButton(
+                            tooltip: 'Remove ${book.title}',
+                            style: IconButton.styleFrom(
+                              backgroundColor: Colors.white.withValues(
+                                alpha: 0.92,
+                              ),
+                              foregroundColor: const Color(0xFFB42318),
+                            ),
+                            onPressed: () => onDeleteBook(book),
+                            icon: const Icon(
+                              Icons.delete_outline_rounded,
+                              size: 20,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 12),
                     Text(
@@ -948,6 +997,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
   int _nextChunkIndex = 0;
   int _currentChunkIndex = 0;
   int _speechStartOffset = 0;
+  int _resumeOffsetWithinChunk = 0;
+  int _latestChunkEnd = 0;
   String? _currentChunk;
   Timer? _progressTimer;
   bool _isSpeaking = false;
@@ -1036,6 +1087,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
       _nextChunkIndex = 0;
       _currentChunkIndex = 0;
       _currentChunk = null;
+      _resumeOffsetWithinChunk = 0;
+      _latestChunkEnd = 0;
       if (_speechChunks.isEmpty) return;
       setState(() {
         _isSpeaking = true;
@@ -1064,6 +1117,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
         !_isPaused) {
       _currentChunkIndex = _nextChunkIndex;
       _currentChunk = _speechChunks[_currentChunkIndex];
+      _resumeOffsetWithinChunk = 0;
+      _latestChunkEnd = 0;
       await _tts.speak(_currentChunk!);
       if (_stopRequested || _isPaused) {
         _runnerActive = false;
@@ -1092,13 +1147,26 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
     try {
       _stopRequested = false;
+      final remainingOffset = _latestChunkEnd.clamp(0, chunk.length).toInt();
+      final remainingChunk = chunk.substring(remainingOffset);
+      _resumeOffsetWithinChunk += remainingOffset;
+      _latestChunkEnd = 0;
+      _currentChunk = remainingChunk.isEmpty ? null : remainingChunk;
       setState(() {
         _isPaused = false;
         _isSpeaking = true;
       });
-      await _tts.speak(chunk);
-      if (_stopRequested || _runnerActive) return;
-      _nextChunkIndex = _currentChunkIndex + 1;
+      if (remainingChunk.isEmpty) {
+        _nextChunkIndex = _currentChunkIndex + 1;
+      } else {
+        await _tts.speak(remainingChunk);
+        if (_stopRequested || _isPaused) {
+          _runnerActive = false;
+          return;
+        }
+        _nextChunkIndex = _currentChunkIndex + 1;
+      }
+      if (_stopRequested) return;
       _runnerActive = true;
       await _speakRemainingChunks();
     } catch (_) {
@@ -1135,11 +1203,15 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   void _onSpeechProgress(String text, int start, int end, String word) {
     if (widget.book.text.isEmpty || _speechChunks.isEmpty) return;
+    _latestChunkEnd = end;
     final completedCharacters = _speechChunks
         .take(_currentChunkIndex)
         .fold<int>(0, (total, chunk) => total + chunk.length);
     final progress =
-        (_speechStartOffset + completedCharacters + end) /
+        (_speechStartOffset +
+            completedCharacters +
+            _resumeOffsetWithinChunk +
+            end) /
         widget.book.text.length;
     _scheduleProgressSave(progress);
   }
